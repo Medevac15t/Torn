@@ -1,0 +1,117 @@
+import requests
+import time
+
+API_KEY = "YOUR_API_KEY"
+FACTION_ID = "YOUR_FACTION_ID"
+DISCORD_WEBHOOK = "YOUR_DISCORD_WEBHOOK"
+ROLE_ID = "YOUR_ROLE_ID"
+
+BASE_URL = "https://api.torn.com"
+CHECK_INTERVAL = 60
+
+alerted_members = set()
+currently_flying = set()
+flight_counts = {}
+war_chain_active_previous = False
+
+def get_faction_data():
+    url = f"{BASE_URL}/faction/{FACTION_ID}?selections=basic,chain,wars,rankedwars&key={API_KEY}"
+    return requests.get(url).json()
+
+def get_user_status(user_id):
+    url = f"{BASE_URL}/user/{user_id}?selections=basic&key={API_KEY}"
+    return requests.get(url).json()
+
+def send_discord(message):
+    data = {
+        "content": message,
+        "allowed_mentions": {"roles": [ROLE_ID]}
+    }
+    requests.post(DISCORD_WEBHOOK, json=data)
+
+def is_war_or_chain_active(faction_data):
+    chain_active = faction_data.get("chain", {}).get("current", 0) > 0
+
+    ranked = faction_data.get("rankedwars", {})
+    wars = faction_data.get("wars", {})
+
+    war_active = any(war.get("end", 0) == 0 for war in ranked.values())
+    war_active |= any(war.get("end", 0) == 0 for war in wars.values())
+
+    return chain_active or war_active
+
+def post_summary(members):
+    if not flight_counts:
+        send_discord("✅ **War/Chain Ended**\nNo members flew during active operations. Outstanding discipline.")
+        return
+
+    sorted_offenders = sorted(flight_counts.items(), key=lambda x: x[1], reverse=True)
+
+    report = "📊 **War/Chain Flight Summary Report**\n"
+    report += "----------------------------------\n"
+
+    total_flights = sum(flight_counts.values())
+    report += f"Total Flights: **{total_flights}**\n\n"
+
+    for user_id, count in sorted_offenders:
+        name = members.get(str(user_id), {}).get("name", "Unknown")
+        report += f"{name} [{user_id}] — {count} flights\n"
+
+    send_discord(report)
+
+def main():
+    global alerted_members, currently_flying
+    global flight_counts, war_chain_active_previous
+
+    print("Monitoring Torn war/chain flights...\n")
+
+    while True:
+        faction_data = get_faction_data()
+
+        if "error" in faction_data:
+            print("API Error:", faction_data["error"]["error"])
+            break
+
+        war_chain_active = is_war_or_chain_active(faction_data)
+        members = faction_data.get("members", {})
+
+        # War/Chain ACTIVE
+        if war_chain_active:
+            for user_id, member_info in members.items():
+                user_data = get_user_status(user_id)
+                if "error" in user_data:
+                    continue
+
+                state = user_data.get("status", {}).get("state", "").lower()
+
+                if state == "traveling":
+                    if user_id not in currently_flying:
+                        # New flight detected
+                        flight_counts[user_id] = flight_counts.get(user_id, 0) + 1
+                        currently_flying.add(user_id)
+
+                        send_discord(
+                            f"<@&{ROLE_ID}>\n"
+                            f"✈️ **Flight During Active War/Chain**\n"
+                            f"{member_info['name']} [{user_id}] took off.\n"
+                            f"Total Flights This War: {flight_counts[user_id]}"
+                        )
+                else:
+                    if user_id in currently_flying:
+                        currently_flying.remove(user_id)
+
+        # War/Chain JUST ENDED
+        if war_chain_active_previous and not war_chain_active:
+            post_summary(members)
+
+            # Reset tracking
+            flight_counts = {}
+            currently_flying = set()
+            alerted_members = set()
+
+        war_chain_active_previous = war_chain_active
+
+        time.sleep(CHECK_INTERVAL)
+
+if __name__ == "__main__":
+    main()
